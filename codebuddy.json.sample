@@ -1,0 +1,5 @@
+[
+    {
+        "authorization": "your_codebuddy_jwt_token_here"
+    }
+]
