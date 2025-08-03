@@ -2,7 +2,30 @@ from fastapi import FastAPI, Request, Response, HTTPException, Header
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
-import json
+import json as _json
+
+# 重写json.loads以使用我们的安全版本
+def safe_json_loads_global(data):
+    """全局安全JSON解析函数"""
+    if isinstance(data, (bytes, str)):
+        return safe_json_loads(data)
+    else:
+        return _json.loads(data)
+
+# 替换json.loads
+class JsonModule:
+    @staticmethod
+    def loads(data):
+        return safe_json_loads_global(data)
+
+    @staticmethod
+    def dumps(*args, **kwargs):
+        return _json.dumps(*args, **kwargs)
+
+    JSONDecodeError = _json.JSONDecodeError
+    JSONDecoder = _json.JSONDecoder
+
+json = JsonModule()
 import os
 import logging
 from typing import Dict, Any, List, Optional, Union, AsyncGenerator
@@ -36,6 +59,7 @@ def safe_json_loads(data: Union[bytes, str]) -> Dict[str, Any]:
     """
     安全的JSON解析函数，自动处理bytes/string类型转换和详细错误诊断
     """
+    logger.debug(f"[SAFE_JSON] 开始解析，数据类型: {type(data)}, 长度: {len(data) if data else 0}")
     try:
         # 检测数据类型并进行适当转换
         if isinstance(data, bytes):
@@ -44,34 +68,143 @@ def safe_json_loads(data: Union[bytes, str]) -> Dict[str, Any]:
                 data_str = data.decode('utf-8')
             except UnicodeDecodeError as e:
                 logger.error(f"UTF-8解码失败: {e}")
-                raise json.JSONDecodeError(f"请求体编码错误: {e}", str(data[:50]), 0)
+                raise _json.JSONDecodeError(f"请求体编码错误: {e}", str(data[:50]), 0)
         elif isinstance(data, str):
             data_str = data
         else:
             logger.error(f"不支持的数据类型: {type(data)}")
-            raise json.JSONDecodeError(f"不支持的数据类型: {type(data)}", str(data), 0)
-        
+            raise _json.JSONDecodeError(f"不支持的数据类型: {type(data)}", str(data), 0)
+
         # 验证数据不为空
         if not data_str.strip():
             logger.error("请求体为空")
-            raise json.JSONDecodeError("请求体为空", data_str, 0)
-        
+            raise _json.JSONDecodeError("请求体为空", data_str, 0)
+
+        # 清理数据：移除可能的额外空白字符和换行符
+        data_str = data_str.strip()
+
+        # 检查是否包含多个JSON对象或额外数据
+        if '}' in data_str and '{' in data_str:
+            # 查找第一个完整的JSON对象结束位置
+            brace_count = 0
+            first_json_end = -1
+            in_string = False
+            escape_next = False
+
+            for i, char in enumerate(data_str):
+                if escape_next:
+                    escape_next = False
+                    continue
+
+                if char == '\\':
+                    escape_next = True
+                    continue
+
+                if char == '"' and not escape_next:
+                    in_string = not in_string
+                    continue
+
+                if not in_string:
+                    if char == '{':
+                        brace_count += 1
+                    elif char == '}':
+                        brace_count -= 1
+                        if brace_count == 0:
+                            first_json_end = i + 1
+                            break
+
+            if first_json_end > 0 and first_json_end < len(data_str):
+                # 检查后面是否还有非空白字符
+                remaining = data_str[first_json_end:].strip()
+                if remaining:
+                    logger.warning(f"检测到额外数据，只解析第一个JSON对象。")
+                    logger.warning(f"原始长度: {len(data_str)}, 截取长度: {first_json_end}, 额外数据长度: {len(remaining)}")
+                    logger.debug(f"额外数据预览: {remaining[:200]}...")
+                    data_str = data_str[:first_json_end]
+
         # 尝试JSON解析
-        return json.loads(data_str)
-        
-    except json.JSONDecodeError as e:
+        try:
+            return _json.loads(data_str)
+        except _json.JSONDecodeError as parse_error:
+            # 如果解析失败，尝试更激进的修复
+            if "Extra data" in str(parse_error):
+                logger.warning(f"JSON解析失败，尝试修复Extra data问题...")
+                try:
+                    # 尝试只解析到第一个有效的JSON对象结束
+                    decoder = _json.JSONDecoder()
+                    obj, idx = decoder.raw_decode(data_str)
+                    logger.warning(f"成功解析到位置 {idx}，剩余数据长度: {len(data_str) - idx}")
+                    return obj
+                except (_json.JSONDecodeError, ValueError) as e:
+                    logger.error(f"修复尝试失败: {e}")
+                    # 重新抛出原始错误
+                    raise parse_error
+            else:
+                # 重新抛出原始错误
+                raise parse_error
+
+    except _json.JSONDecodeError as e:
         # 记录详细的错误诊断信息
         logger.error(f"JSON解析错误 - 位置: 第{e.lineno}行第{e.colno}列 (字符{e.pos})")
         logger.error(f"错误消息: {e.msg}")
         if isinstance(data, (bytes, str)):
-            # 安全地显示前50个字符用于调试，避免敏感信息泄露
-            preview = str(data)[:50] if len(str(data)) > 50 else str(data)
+            # 安全地显示前100个字符用于调试，避免敏感信息泄露
+            preview = str(data)[:100] if len(str(data)) > 100 else str(data)
             logger.error(f"请求体预览: {preview}...")
             logger.error(f"数据类型: {type(data)}, 长度: {len(data)}")
+
+            # 如果是"Extra data"错误，尝试提供更多诊断信息
+            if "Extra data" in e.msg:
+                logger.error(f"检测到额外数据错误，错误位置附近的内容:")
+                start_pos = max(0, e.pos - 50)
+                end_pos = min(len(str(data)), e.pos + 50)
+                context = str(data)[start_pos:end_pos]
+                logger.error(f"位置 {e.pos} 附近: ...{context}...")
+
+                # 尝试手动查找第一个完整JSON对象
+                data_str_debug = str(data) if isinstance(data, str) else data.decode('utf-8', errors='ignore')
+                logger.error(f"尝试手动解析JSON对象...")
+                try:
+                    # 查找第一个 { 和对应的 }
+                    first_brace = data_str_debug.find('{')
+                    if first_brace >= 0:
+                        brace_count = 0
+                        in_string = False
+                        escape_next = False
+
+                        for i in range(first_brace, len(data_str_debug)):
+                            char = data_str_debug[i]
+
+                            if escape_next:
+                                escape_next = False
+                                continue
+
+                            if char == '\\':
+                                escape_next = True
+                                continue
+
+                            if char == '"' and not escape_next:
+                                in_string = not in_string
+                                continue
+
+                            if not in_string:
+                                if char == '{':
+                                    brace_count += 1
+                                elif char == '}':
+                                    brace_count -= 1
+                                    if brace_count == 0:
+                                        json_end = i + 1
+                                        logger.error(f"找到完整JSON对象，结束位置: {json_end}")
+                                        if json_end < len(data_str_debug):
+                                            remaining = data_str_debug[json_end:].strip()
+                                            logger.error(f"剩余数据: {remaining[:200]}...")
+                                        break
+                except Exception as debug_e:
+                    logger.error(f"调试解析失败: {debug_e}")
         raise
     except Exception as e:
         logger.error(f"JSON解析过程中发生未知错误: {e}")
-        raise json.JSONDecodeError(f"JSON解析失败: {e}", str(data)[:50] if data else "", 0)
+        raise _json.JSONDecodeError(f"JSON解析失败: {e}", str(data)[:50] if data else "", 0)
 
 class OpenAIMessage(BaseModel):
     role: str
@@ -131,20 +264,35 @@ class AnthropicRequest(BaseModel):
 def convert_openai_to_anthropic(openai_req: Dict[str, Any]) -> Dict[str, Any]:
     anthropic_messages = []
     system_content = None
-    
+
+    # 检查messages字段是否存在且不为None
+    if "messages" not in openai_req or openai_req["messages"] is None:
+        logger.error("OpenAI请求中缺少messages字段或messages为None")
+        raise ValueError("OpenAI请求中缺少messages字段或messages为None")
+
     for msg in openai_req["messages"]:
-        role = msg["role"]
+        # 检查消息是否为None，跳过无效消息
+        if msg is None:
+            logger.warning("跳过None消息")
+            continue
+
+        # 确保msg是字典类型
+        if not isinstance(msg, dict):
+            logger.warning(f"跳过非字典类型的消息: {type(msg)}")
+            continue
+
+        role = msg.get("role", "")
         content = msg.get("content", "")
-        
+
         if role == "system":
             system_content = content
             continue
-            
+
         if role == "function":
             role = "assistant"
-            
+
         anthropic_content = []
-        
+
         if isinstance(content, str):
             if content:
                 anthropic_content.append({"type": "text", "text": content})
@@ -158,7 +306,7 @@ def convert_openai_to_anthropic(openai_req: Dict[str, Any]) -> Dict[str, Any]:
                         url = image_data.get("url", "")
                     else:
                         url = image_data
-                    
+
                     if url.startswith("data:"):
                         media_type, data = url.split(",", 1)
                         media_type = media_type.split(";")[0].split(":")[1]
@@ -170,8 +318,9 @@ def convert_openai_to_anthropic(openai_req: Dict[str, Any]) -> Dict[str, Any]:
                                 "data": data
                             }
                         })
-        
-        if "tool_calls" in msg and msg["tool_calls"]:
+
+        # 安全检查msg是否为字典，避免NoneType错误
+        if isinstance(msg, dict) and "tool_calls" in msg and msg["tool_calls"]:
             for tool_call in msg["tool_calls"]:
                 anthropic_content.append({
                     "type": "tool_use",
@@ -179,15 +328,16 @@ def convert_openai_to_anthropic(openai_req: Dict[str, Any]) -> Dict[str, Any]:
                     "name": tool_call["function"]["name"],
                     "input": json.loads(tool_call["function"]["arguments"])
                 })
-        
-        if "tool_call_id" in msg and msg["tool_call_id"]:
+
+        # 安全检查msg是否为字典，避免NoneType错误
+        if isinstance(msg, dict) and "tool_call_id" in msg and msg["tool_call_id"]:
             tool_result_content = content if isinstance(content, str) else json.dumps(content)
             anthropic_content.append({
                 "type": "tool_result",
                 "tool_use_id": msg["tool_call_id"],
                 "content": tool_result_content
             })
-        
+
         if anthropic_content:
             anthropic_messages.append({
                 "role": "user" if role == "user" else "assistant",
@@ -237,9 +387,22 @@ def convert_openai_to_anthropic(openai_req: Dict[str, Any]) -> Dict[str, Any]:
     
     return anthropic_req
 
-def convert_anthropic_to_openai(anthropic_req: Dict[str, Any]) -> Dict[str, Any]:
+def convert_anthropic_to_openai(anthropic_req: Union[Dict[str, Any], str]) -> Dict[str, Any]:
+    # 检查输入类型，如果是字符串则尝试解析为JSON
+    if isinstance(anthropic_req, str):
+        try:
+            anthropic_req = json.loads(anthropic_req)
+        except _json.JSONDecodeError as e:
+            logger.error(f"无法解析Anthropic请求为JSON: {e}")
+            raise ValueError(f"Anthropic请求格式错误: {anthropic_req[:100]}...")
+
+    # 确保anthropic_req是字典类型
+    if not isinstance(anthropic_req, dict):
+        logger.error(f"Anthropic请求类型错误: {type(anthropic_req)}")
+        raise ValueError(f"Anthropic请求类型错误: {type(anthropic_req)}")
+
     openai_messages = []
-    
+
     if "system" in anthropic_req and anthropic_req["system"]:
         system = anthropic_req["system"]
         if isinstance(system, str):
@@ -251,10 +414,25 @@ def convert_anthropic_to_openai(anthropic_req: Dict[str, Any]) -> Dict[str, Any]
                     system_text += block.get("text", "") + "\n"
             if system_text:
                 openai_messages.append({"role": "system", "content": system_text.strip()})
-    
+
+    # 检查messages字段是否存在且不为None
+    if "messages" not in anthropic_req or anthropic_req["messages"] is None:
+        logger.error("Anthropic请求中缺少messages字段或messages为None")
+        raise ValueError("Anthropic请求中缺少messages字段或messages为None")
+
     for msg in anthropic_req["messages"]:
-        role = msg["role"]
-        content = msg["content"]
+        # 检查消息是否为None，跳过无效消息
+        if msg is None:
+            logger.warning("跳过None消息")
+            continue
+
+        # 确保msg是字典类型
+        if not isinstance(msg, dict):
+            logger.warning(f"跳过非字典类型的消息: {type(msg)}")
+            continue
+
+        role = msg.get("role", "")
+        content = msg.get("content", "")
         
         if isinstance(content, str):
             openai_messages.append({"role": role, "content": content})
@@ -368,7 +546,32 @@ def convert_anthropic_to_openai(anthropic_req: Dict[str, Any]) -> Dict[str, Any]
     
     return openai_req
 
-def convert_openai_response_to_anthropic(openai_resp: Dict[str, Any]) -> Dict[str, Any]:
+def convert_openai_response_to_anthropic(openai_resp: Union[Dict[str, Any], str]) -> Dict[str, Any]:
+    # 检查输入类型，如果是字符串则尝试解析为JSON
+    if isinstance(openai_resp, str):
+        try:
+            openai_resp = json.loads(openai_resp)
+        except _json.JSONDecodeError as e:
+            logger.error(f"无法解析OpenAI响应为JSON: {e}")
+            return {
+                "type": "error",
+                "error": {
+                    "type": "invalid_response",
+                    "message": f"后端响应格式错误: {openai_resp[:100]}..."
+                }
+            }
+
+    # 确保openai_resp是字典类型
+    if not isinstance(openai_resp, dict):
+        logger.error(f"OpenAI响应类型错误: {type(openai_resp)}")
+        return {
+            "type": "error",
+            "error": {
+                "type": "invalid_response",
+                "message": f"后端响应类型错误: {type(openai_resp)}"
+            }
+        }
+
     # Check if this is an error response
     if "error" in openai_resp:
         return {
@@ -707,7 +910,7 @@ async def stream_openai_to_anthropic(response: httpx.Response) -> AsyncGenerator
                 usage = {"output_tokens": output_tokens}
                 yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason, 'stop_sequence': None}, 'usage': usage})}\n\n"
         
-        except json.JSONDecodeError:
+        except _json.JSONDecodeError:
             logger.error(f"Failed to parse chunk: {data}")
             continue
     
@@ -878,7 +1081,7 @@ async def stream_anthropic_to_openai(response: httpx.Response) -> AsyncGenerator
                 }
                 yield f"data: {json.dumps(chunk)}\n\n"
         
-        except json.JSONDecodeError:
+        except _json.JSONDecodeError:
             logger.error(f"Failed to parse event: {data}")
             continue
 
@@ -1019,7 +1222,7 @@ async def openai_chat_completions(request: Request, response: Response):
                 
                 try:
                     anthropic_resp = json.loads(response_text)
-                except json.JSONDecodeError as e:
+                except _json.JSONDecodeError as e:
                     logger.error(f"Failed to parse response as JSON: {e}")
                     logger.error(f"Response text: {response_text}")
                     raise
@@ -1071,9 +1274,25 @@ async def openai_chat_completions(request: Request, response: Response):
 async def anthropic_messages(request: Request, response: Response):
     body = await request.body()
     headers = dict(request.headers)
-    
+
     try:
-        anthropic_req = safe_json_loads(body)
+        # 最激进的JSON修复：直接使用JSONDecoder
+        try:
+            anthropic_req = safe_json_loads(body)
+        except _json.JSONDecodeError as e:
+            if "Extra data" in str(e):
+                logger.warning(f"使用备用JSON解析方法处理Extra data错误")
+                try:
+                    # 使用JSONDecoder直接解析第一个JSON对象
+                    decoder = _json.JSONDecoder()
+                    data_str = body.decode('utf-8') if isinstance(body, bytes) else body
+                    anthropic_req, _ = decoder.raw_decode(data_str)
+                    logger.warning(f"备用解析成功")
+                except Exception as backup_e:
+                    logger.error(f"备用解析也失败: {backup_e}")
+                    raise e
+            else:
+                raise e
         
         if BACKEND_TYPE == "openai":
             openai_req = convert_anthropic_to_openai(anthropic_req)
@@ -1114,17 +1333,58 @@ async def anthropic_messages(request: Request, response: Response):
                     headers,
                     json.dumps(openai_req).encode()
                 )
-                
+
                 response_text = response.text
                 logger.debug(f"Response from backend: {response_text[:500]}...")
-                
+
+                # 检查是否是错误响应
+                if response.status_code >= 400:
+                    # 直接返回错误响应，不进行转换
+                    try:
+                        error_resp = json.loads(response_text)
+                        # 转换为Anthropic错误格式
+                        anthropic_error = {
+                            "type": "error",
+                            "error": {
+                                "type": "api_error",
+                                "message": error_resp.get("error", response_text) if isinstance(error_resp.get("error"), str) else error_resp.get("error", {}).get("message", response_text)
+                            }
+                        }
+                        return JSONResponse(
+                            content=anthropic_error,
+                            status_code=response.status_code,
+                            headers={
+                                "Access-Control-Allow-Origin": "*",
+                                "Access-Control-Allow-Methods": "POST, OPTIONS",
+                                "Access-Control-Allow-Headers": "Content-Type, x-api-key, Authorization"
+                            }
+                        )
+                    except _json.JSONDecodeError:
+                        # 如果无法解析错误响应，返回通用错误
+                        anthropic_error = {
+                            "type": "error",
+                            "error": {
+                                "type": "api_error",
+                                "message": response_text[:200] + "..." if len(response_text) > 200 else response_text
+                            }
+                        }
+                        return JSONResponse(
+                            content=anthropic_error,
+                            status_code=response.status_code,
+                            headers={
+                                "Access-Control-Allow-Origin": "*",
+                                "Access-Control-Allow-Methods": "POST, OPTIONS",
+                                "Access-Control-Allow-Headers": "Content-Type, x-api-key, Authorization"
+                            }
+                        )
+
                 try:
                     openai_resp = json.loads(response_text)
-                except json.JSONDecodeError as e:
+                except _json.JSONDecodeError as e:
                     logger.error(f"Failed to parse response as JSON: {e}")
                     logger.error(f"Response text: {response_text}")
                     raise
-                
+
                 anthropic_resp = convert_openai_response_to_anthropic(openai_resp)
                 # 直接在 JSONResponse 中添加 CORS 头
                 return JSONResponse(
@@ -1169,7 +1429,7 @@ async def anthropic_messages(request: Request, response: Response):
                 )
                 return JSONResponse(content=response.json())
     
-    except json.JSONDecodeError as e:
+    except _json.JSONDecodeError as e:
         logger.error(f"Error in messages - JSON解析失败: {str(e)}")
         logger.error(f"请求详情 - Content-Type: {headers.get('content-type', 'unknown')}")
         logger.error(f"请求详情 - Content-Length: {headers.get('content-length', 'unknown')}")
