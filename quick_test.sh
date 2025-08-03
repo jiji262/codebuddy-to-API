@@ -138,7 +138,8 @@ test_anthropic_messages() {
 
 # 测试流式响应
 test_streaming() {
-    timeout 10 curl -s -X POST "$API_BASE_URL/v1/chat/completions" \
+    # 使用 head 来限制输出，避免 timeout 命令的兼容性问题
+    curl -s -X POST "$API_BASE_URL/v1/chat/completions" \
          -H "Content-Type: application/json" \
          -H "Authorization: Bearer $API_KEY" \
          -d '{
@@ -146,7 +147,7 @@ test_streaming() {
            "messages": [{"role": "user", "content": "Hi"}],
            "max_tokens": 5,
            "stream": true
-         }' | grep -q "data:"
+         }' | head -3 | grep -q "data:"
 }
 
 # 测试工具调用

@@ -1,5 +1,6 @@
-from fastapi import FastAPI, Request, HTTPException, Header
+from fastapi import FastAPI, Request, Response, HTTPException, Header
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
 import httpx
 import json
 import os
@@ -16,6 +17,16 @@ logger = logging.getLogger(__name__)
 
 
 app = FastAPI()
+
+# 添加 CORS 中间件 - 更宽松的配置
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,  # 改为 False 避免冲突
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+    expose_headers=["*"]
+)
 
 BACKEND_TYPE = os.getenv("BACKEND_TYPE", "openai").lower()
 BACKEND_BASE_URL = os.getenv("BACKEND_BASE_URL", "http://localhost:8856")
@@ -368,13 +379,23 @@ def convert_openai_response_to_anthropic(openai_resp: Dict[str, Any]) -> Dict[st
             }
         }
     
-    # Check if choices exist
+    # Check if choices exist and handle empty choices gracefully
     if "choices" not in openai_resp or not openai_resp["choices"]:
+        # For tool result processing, an empty response might be normal
+        # Return a minimal valid response instead of an error
+        logger.warning("OpenAI response has no choices, returning minimal response")
+        usage = openai_resp.get("usage", {})
         return {
-            "type": "error",
-            "error": {
-                "type": "invalid_response",
-                "message": "No choices in OpenAI response"
+            "id": f"msg_{openai_resp.get('id', uuid.uuid4().hex)}",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": ""}],
+            "model": openai_resp.get("model", "unknown"),
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": usage.get("prompt_tokens", 0),
+                "output_tokens": usage.get("completion_tokens", 0)
             }
         }
     
@@ -938,7 +959,7 @@ async def forward_request(
         return response
 
 @app.post("/v1/chat/completions")
-async def openai_chat_completions(request: Request):
+async def openai_chat_completions(request: Request, response: Response):
     body = await request.body()
     headers = dict(request.headers)
     
@@ -1039,7 +1060,7 @@ async def openai_chat_completions(request: Request):
         )
 
 @app.post("/v1/messages")
-async def anthropic_messages(request: Request):
+async def anthropic_messages(request: Request, response: Response):
     body = await request.body()
     headers = dict(request.headers)
     
@@ -1097,7 +1118,15 @@ async def anthropic_messages(request: Request):
                     raise
                 
                 anthropic_resp = convert_openai_response_to_anthropic(openai_resp)
-                return JSONResponse(content=anthropic_resp)
+                # 直接在 JSONResponse 中添加 CORS 头
+                return JSONResponse(
+                    content=anthropic_resp,
+                    headers={
+                        "Access-Control-Allow-Origin": "*",
+                        "Access-Control-Allow-Methods": "POST, OPTIONS",
+                        "Access-Control-Allow-Headers": "Content-Type, x-api-key, Authorization"
+                    }
+                )
         else:
             if anthropic_req.get("stream"):
                 # For streaming with Anthropic backend, properly handle the stream
@@ -1195,9 +1224,29 @@ async def count_tokens(request: Request):
         )
         return JSONResponse(content=response.json())
 
+@app.options("/v1/messages")
+@app.options("/v1/chat/completions")
+async def options_handler():
+    return JSONResponse(
+        content={"message": "OK"},
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, x-api-key, Authorization",
+            "Access-Control-Max-Age": "86400"
+        }
+    )
+
 @app.get("/")
 async def health_check():
-    return {"status": "healthy", "backend_type": BACKEND_TYPE, "backend_url": BACKEND_BASE_URL}
+    return JSONResponse(
+        content={"status": "healthy", "backend_type": BACKEND_TYPE, "backend_url": BACKEND_BASE_URL},
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "*"
+        }
+    )
 
 if __name__ == "__main__":
     import uvicorn

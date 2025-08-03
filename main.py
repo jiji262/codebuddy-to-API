@@ -12,6 +12,19 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 
+# 全局 httpx 客户端
+http_client = None
+
+def create_httpx_client():
+    """创建一个配置好的 httpx 客户端"""
+    return httpx.AsyncClient(
+        verify=False,  # 完全禁用 SSL 验证
+        timeout=httpx.Timeout(60.0, connect=30.0),
+        limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+        follow_redirects=True
+    )
+
+
 class ConfigManager:
     def __init__(self):
         self.auth_tokens = []
@@ -85,8 +98,12 @@ config_manager = ConfigManager()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global http_client
     await config_manager.load_configs()
+    http_client = create_httpx_client()
     yield
+    if http_client:
+        await http_client.aclose()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -149,7 +166,9 @@ async def chat_completions(request: Request):
             system = m["content"]
             break
     if system is None:
-        messages.insert(0, {"role": "system", "content": '.'})
+        # 添加一个更明确的系统消息，避免触发内置工具
+        system_content = "You are a helpful assistant. Please respond to user queries directly without using any built-in tools unless explicitly requested."
+        messages.insert(0, {"role": "system", "content": system_content})
         body["messages"] = messages
     
     # 获取下一个可用的认证令牌
@@ -165,7 +184,8 @@ async def chat_completions(request: Request):
     
     if is_stream:
         async def stream_response_generator():
-            async with httpx.AsyncClient() as client:
+            try:
+                client = http_client
                 async with client.stream(
                     "POST",
                     url,
@@ -175,14 +195,18 @@ async def chat_completions(request: Request):
                 ) as response:
                     async for chunk in response.aiter_bytes():
                         yield chunk
-        
+            except Exception as e:
+                error_msg = f"连接到 CodeBuddy API 失败: {str(e)}"
+                yield f'data: {{"error": {{"message": "{error_msg}", "type": "connection_error"}}}}\n\n'
+
         return StreamingResponse(
             stream_response_generator(),
             media_type="text/event-stream"
         )
     else:
-        body["stream"] = True
-        async with httpx.AsyncClient() as client:
+        try:
+            body["stream"] = True
+            client = http_client
             response_id = None
             response_model = body["model"]
             content_parts = []
@@ -190,7 +214,7 @@ async def chat_completions(request: Request):
             finish_reason = None
             usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
             response_status = 200
-            
+
             async with client.stream(
                 "POST",
                 url,
@@ -288,9 +312,22 @@ async def chat_completions(request: Request):
             if final_response["choices"][0]["message"]["tool_calls"] is None:
                 del final_response["choices"][0]["message"]["tool_calls"]
             
+                return Response(
+                    content=json.dumps(final_response),
+                    status_code=200,
+                    media_type="application/json"
+                )
+        except Exception as e:
+            error_msg = f"连接到 CodeBuddy API 失败: {str(e)}"
             return Response(
-                content=json.dumps(final_response),
-                status_code=200,
+                content=json.dumps({
+                    "error": {
+                        "message": error_msg,
+                        "type": "connection_error",
+                        "details": str(e)
+                    }
+                }),
+                status_code=500,
                 media_type="application/json"
             )
 
