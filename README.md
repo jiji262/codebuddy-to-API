@@ -2,6 +2,8 @@
 
 基于 FastAPI 的 API 代理服务，将 CodeBuddy AI 服务包装成 OpenAI/Anthropic 兼容的 API 接口。
 
+![claude code](./images/cc.png)
+
 ## ✨ 功能特性
 
 - 🔄 OpenAI ↔ Anthropic 格式转换

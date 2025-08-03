@@ -960,11 +960,19 @@ async def forward_request(
 
 @app.post("/v1/chat/completions")
 async def openai_chat_completions(request: Request, response: Response):
+    # 添加详细的请求日志
+    logger.info(f"[PROXY] Received OpenAI chat completions request from {request.client.host if request.client else 'unknown'}")
+    logger.info(f"[PROXY] Request headers: {dict(request.headers)}")
+    
     body = await request.body()
     headers = dict(request.headers)
     
+    logger.info(f"[PROXY] Request body length: {len(body)}")
+    logger.info(f"[PROXY] Backend type: {BACKEND_TYPE}, Backend URL: {BACKEND_BASE_URL}")
+    
     try:
         openai_req = safe_json_loads(body)
+        logger.info(f"[PROXY] Parsed request - Model: {openai_req.get('model')}, Stream: {openai_req.get('stream')}")
         
         if BACKEND_TYPE == "anthropic":
             anthropic_req = convert_openai_to_anthropic(openai_req)

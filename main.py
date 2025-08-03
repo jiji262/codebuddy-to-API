@@ -9,6 +9,7 @@ import aiofiles
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 
@@ -108,6 +109,20 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+# 添加CORS中间件
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/")
+async def health_check():
+    return {"status": "healthy", "message": "CodeBuddy API is running"}
+
 
 @app.get("/v1/models")
 async def list_models():
@@ -125,8 +140,22 @@ async def list_models():
     return {"object": "list", "data": models_data}
 
 
+@app.options("/v1/chat/completions")
+async def chat_completions_options():
+    return Response(
+        status_code=200,
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+            "Access-Control-Allow-Headers": "*",
+        }
+    )
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
+    print(f"[DEBUG] Received request from {request.client.host if request.client else 'unknown'}")
+    print(f"[DEBUG] Headers: {dict(request.headers)}")
     # 验证API密钥
     auth_header = request.headers.get("Authorization")
     if not auth_header:
@@ -312,11 +341,16 @@ async def chat_completions(request: Request):
             if final_response["choices"][0]["message"]["tool_calls"] is None:
                 del final_response["choices"][0]["message"]["tool_calls"]
             
-                return Response(
-                    content=json.dumps(final_response),
-                    status_code=200,
-                    media_type="application/json"
-                )
+            return Response(
+                content=json.dumps(final_response),
+                status_code=200,
+                media_type="application/json",
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+                    "Access-Control-Allow-Headers": "*",
+                }
+            )
         except Exception as e:
             error_msg = f"连接到 CodeBuddy API 失败: {str(e)}"
             return Response(
